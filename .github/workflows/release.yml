@@ -1,4 +1,4 @@
-name: Generic Linux & Windows Release
+name: Generic Linux & Windows Release (x86-64-v3)
 
 on:
   push:
@@ -20,11 +20,14 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
   CARGO_PROFILE_RELEASE_LTO: "fat"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
   CARGO_PROFILE_RELEASE_PANIC: "abort"
-  CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
   CARGO_PROFILE_RELEASE_STRIP: "symbols"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "false"
+  CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "false"
 
 jobs:
   check:
@@ -73,9 +76,9 @@ jobs:
     env:
       CC: clang
       CXX: clang++
-      CFLAGS: "-march=x86-64-v3 -O2 -pipe -fno-plt"
-      CXXFLAGS: "-march=x86-64-v3 -O2 -pipe -fno-plt"
-      RUSTFLAGS: "-C target-cpu=x86-64-v3 -C linker=clang -C link-arg=-fuse-ld=lld -C link-arg=-Wl,-O2,--as-needed,--icf=safe"
+      CFLAGS: "-march=x86-64-v3 -O2 -g0 -pipe -fno-plt -ffunction-sections -fdata-sections"
+      CXXFLAGS: "-march=x86-64-v3 -O2 -g0 -pipe -fno-plt -ffunction-sections -fdata-sections"
+      RUSTFLAGS: "-C target-cpu=x86-64-v3 -C debuginfo=0 -C linker=clang -C link-arg=-fuse-ld=lld -C link-arg=-Wl,-O2,--as-needed,--gc-sections,--icf=safe"
 
     steps:
       - name: Checkout upstream repository
@@ -100,7 +103,7 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: linux-x64v3-fatlto-o2-lld
+          key: linux-x64v3-fatlto-o2-lld-nodebug
 
       - name: Build Optimized Release Binaries
         run: |
@@ -128,8 +131,8 @@ jobs:
             install -m755 target/release/mdm-nmhost mdm-linux-x64v3/
           fi
 
-          # Final strip pass for any C/C++ static library symbols
-          llvm-strip --strip-all mdm-linux-x64v3/* 2>/dev/null || strip mdm-linux-x64v3/*
+          # Strip all remaining symbol and debug sections
+          llvm-strip --strip-all mdm-linux-x64v3/* 2>/dev/null || strip --strip-all mdm-linux-x64v3/*
 
           # High-ratio multi-threaded gzip compression (standard .tar.gz)
           tar -I "pigz -9" -cf misterdownloadmanager-linux-x86_64-v3.tar.gz -C mdm-linux-x64v3 .
@@ -143,11 +146,13 @@ jobs:
           if-no-files-found: error
 
   build-windows-x64:
-    name: Build Windows Installer (x64)
+    name: Build Windows Installer (x86-64-v3)
     needs: check
     if: needs.check.outputs.skip != 'true'
     runs-on: windows-latest
     timeout-minutes: 90
+    env:
+      RUSTFLAGS: "-C target-cpu=x86-64-v3 -C debuginfo=0 -C link-arg=/OPT:REF -C link-arg=/OPT:ICF"
 
     steps:
       - name: Checkout upstream repository
@@ -165,80 +170,30 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: win-x64-fatlto-o2
+          key: win-x64v3-fatlto-o2-nodebug
 
-      - name: Build Optimized Release Binaries
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --release --locked --target x86_64-pc-windows-msvc
-          cargo build --release --locked --target x86_64-pc-windows-msvc -p mdm-nmhost
+      - name: Install NASM
+        if: runner.arch != 'ARM64'
+        uses: ./.github/actions/nasm
 
-      - name: Package Windows x64 installer
+      - name: Install Inno Setup
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
-          $stagingDir = "mdm-win-staging"
-          $outDir = "mdm-win-installer"
-          $targetDir = "target\x86_64-pc-windows-msvc\release"
-          New-Item -ItemType Directory -Force -Path $stagingDir, $outDir | Out-Null
-
-          if (Test-Path "$targetDir\misterdownloadmanager.exe") {
-            $mainExe = "$targetDir\misterdownloadmanager.exe"
-          } elseif (Test-Path "$targetDir\mdm.exe") {
-            $mainExe = "$targetDir\mdm.exe"
-          } else {
-            Write-Error "Main .exe binary not found in $targetDir"
-          }
-          Copy-Item $mainExe "$stagingDir\MisterDownloadManager.exe"
-
-          if (Test-Path "$targetDir\misterdownloadmanager-nmhost.exe") {
-            Copy-Item "$targetDir\misterdownloadmanager-nmhost.exe" "$stagingDir\"
-          } elseif (Test-Path "$targetDir\mdm-nmhost.exe") {
-            Copy-Item "$targetDir\mdm-nmhost.exe" "$stagingDir\"
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
           }
 
-          @'
-          [Setup]
-          AppName=Mister Download Manager
-          AppVersion=0.0.0-${SHORT_SHA}
-          DefaultDirName={autopf}\MisterDownloadManager
-          DefaultGroupName=Mister Download Manager
-          UninstallDisplayIcon={app}\MisterDownloadManager.exe
-          OutputDir=..\mdm-win-installer
-          OutputBaseFilename=MisterDownloadManager-windows-x86_64-setup
-          Compression=lzma2/ultra64
-          SolidCompression=yes
-          ArchitecturesAllowed=x64compatible
-          ArchitecturesInstallIn64BitMode=x64compatible
-          PrivilegesRequired=lowest
-          PrivilegesRequiredOverridesAllowed=dialog
-
-          [Tasks]
-          Name: "desktopicon"; Description: "Create a &desktop icon"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
-
-          [Files]
-          Source: "*"; DestDir: "{app}"; Excludes: "*.iss"; Flags: ignoreversion recursesubdirs
-
-          [Icons]
-          Name: "{autoprograms}\Mister Download Manager"; Filename: "{app}\MisterDownloadManager.exe"
-          Name: "{autodesktop}\Mister Download Manager"; Filename: "{app}\MisterDownloadManager.exe"; Tasks: desktopicon
-          '@.Replace('${SHORT_SHA}', "${{ needs.check.outputs.short_sha }}") | Set-Content -Path "$stagingDir\installer.iss" -Encoding UTF8
-
-          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
-          if (-not $iscc) {
-            winget install --id JRSoftware.InnoSetup --accept-source-agreements --accept-package-agreements --silent
-            $env:Path += ";${env:ProgramFiles(x86)}\Inno Setup 6;${env:ProgramFiles}\Inno Setup 7"
-          }
-
-          ISCC.exe "$stagingDir\installer.iss"
-          Get-ChildItem $outDir | Format-Table Name, Length
+      - name: Build and pack Windows x64 installer
+        shell: pwsh
+        run: |
+          ./tools/installer/build.ps1 -Arch x64
+          Get-ChildItem target/dist | Format-Table Name, Length
 
       - name: Upload Windows Installer Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: misterdownloadmanager-windows-x86_64-setup
-          path: mdm-win-installer/MisterDownloadManager-windows-x86_64-setup.exe
+          name: misterdownloadmanager-windows-x64
+          path: target/dist/*-setup.exe
           if-no-files-found: error
 
   publish:
@@ -258,16 +213,16 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: "build-${{ github.run_number }}-${{ needs.check.outputs.short_sha }}"
-          name: "Optimized Build #${{ github.run_number }} (${{ needs.check.outputs.short_sha }})"
+          name: "Optimized x64-v3 Build #${{ github.run_number }} (${{ needs.check.outputs.short_sha }})"
           body: |
-            Automated Linux (`x86-64-v3`) and Windows (`x64`) optimized release of MisterDownloadManager built from upstream commit [`${{ needs.check.outputs.short_sha }}`](https://github.com/anefzaoui/misterdownloadmanager/commit/${{ needs.check.outputs.sha }}).
+            Automated Linux and Windows `x86-64-v3` optimized release of MisterDownloadManager built from upstream commit [`${{ needs.check.outputs.short_sha }}`](https://github.com/anefzaoui/misterdownloadmanager/commit/${{ needs.check.outputs.sha }}).
 
-            - **Shared Flags:** `opt-level=2`, Fat LTO, `codegen-units=1`, `panic=abort`, stripped
-            - **Linux Archive:** `misterdownloadmanager-linux-x86_64-v3.tar.gz` (`target-cpu=x86-64-v3`, Clang + LLD, `--icf=safe`)
-            - **Windows Installer:** `MisterDownloadManager-windows-x86_64-setup.exe` (`x86_64-pc-windows-msvc`, Inno Setup LZMA2)
+            - **Flags:** `x86-64-v3`, `opt-level=2`, Fat LTO, `codegen-units=1`, `panic=abort`, debug stripped/disabled
+            - **Linux Archive:** `misterdownloadmanager-linux-x86_64-v3.tar.gz` (Clang + LLD, `--gc-sections`, `--icf=safe`)
+            - **Windows Installer:** `MisterDownloadManager-*-setup.exe` (`x86_64-pc-windows-msvc`, via `tools/installer/build.ps1`)
           files: |
             release-assets/misterdownloadmanager-linux-x86_64-v3.tar.gz
-            release-assets/MisterDownloadManager-windows-x86_64-setup.exe
+            release-assets/*-setup.exe
           fail_on_unmatched_files: true
           make_latest: true
           draft: false
