@@ -67,6 +67,29 @@ jobs:
           fi
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
+  geo:
+    name: Build GeoIP data (Windows)
+    needs: check
+    if: needs.check.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout upstream repository
+        uses: actions/checkout@v4
+        with:
+          repository: anefzaoui/misterdownloadmanager
+          ref: ${{ needs.check.outputs.sha }}
+          persist-credentials: false
+
+      - name: Build IP-to-country table
+        run: python3 tools/geo/build.py --release
+
+      - name: Upload geo-data
+        uses: actions/upload-artifact@v4
+        with:
+          name: geo-data
+          path: crates/geo/data/*
+          retention-days: 1
+
   build-linux-generic:
     name: Build Linux tar.gz (x86-64-v3)
     needs: check
@@ -147,11 +170,13 @@ jobs:
 
   build-windows-x64:
     name: Build Windows Installer (x86-64-v3)
-    needs: check
+    needs: [check, geo]
     if: needs.check.outputs.skip != 'true'
     runs-on: windows-latest
     timeout-minutes: 90
     env:
+      CFLAGS: "/O2 /arch:AVX2 /Gy"
+      CXXFLAGS: "/O2 /arch:AVX2 /Gy"
       RUSTFLAGS: "-C target-cpu=x86-64-v3 -C debuginfo=0 -C link-arg=/OPT:REF -C link-arg=/OPT:ICF"
 
     steps:
@@ -161,6 +186,12 @@ jobs:
           repository: anefzaoui/misterdownloadmanager
           ref: ${{ needs.check.outputs.sha }}
           persist-credentials: false
+
+      - name: Download geo-data
+        uses: actions/download-artifact@v4
+        with:
+          name: geo-data
+          path: crates/geo/data
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -173,7 +204,6 @@ jobs:
           key: win-x64v3-fatlto-o2-nodebug
 
       - name: Install NASM
-        if: runner.arch != 'ARM64'
         uses: ./.github/actions/nasm
 
       - name: Install Inno Setup
@@ -193,7 +223,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: misterdownloadmanager-windows-x64
-          path: target/dist/*-setup.exe
+          path: target/dist/MisterDownloadManager-*-setup.exe
           if-no-files-found: error
 
   publish:
@@ -217,12 +247,12 @@ jobs:
           body: |
             Automated Linux and Windows `x86-64-v3` optimized release of MisterDownloadManager built from upstream commit [`${{ needs.check.outputs.short_sha }}`](https://github.com/anefzaoui/misterdownloadmanager/commit/${{ needs.check.outputs.sha }}).
 
-            - **Flags:** `x86-64-v3`, `opt-level=2`, Fat LTO, `codegen-units=1`, `panic=abort`, debug stripped/disabled
+            - **Optimization:** `x86-64-v3` (AVX2/FMA/BMI), `opt-level=2`, Fat LTO, `codegen-units=1`, `panic=abort`, debug stripped/disabled
             - **Linux Archive:** `misterdownloadmanager-linux-x86_64-v3.tar.gz` (Clang + LLD, `--gc-sections`, `--icf=safe`)
-            - **Windows Installer:** `MisterDownloadManager-*-setup.exe` (`x86_64-pc-windows-msvc`, via `tools/installer/build.ps1`)
+            - **Windows Installer:** `MisterDownloadManager-*-setup.exe` (`x86-64-v3`, `x86_64-pc-windows-msvc`, via `tools/installer/build.ps1`)
           files: |
             release-assets/misterdownloadmanager-linux-x86_64-v3.tar.gz
-            release-assets/*-setup.exe
+            release-assets/MisterDownloadManager-*-setup.exe
           fail_on_unmatched_files: true
           make_latest: true
           draft: false
