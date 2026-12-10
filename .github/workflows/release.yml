@@ -143,7 +143,7 @@ jobs:
           if-no-files-found: error
 
   build-windows-x64:
-    name: Build Windows zip (x86-64-v3)
+    name: Build Windows Installer (x86-64-v3)
     needs: check
     if: needs.check.outputs.skip != 'true'
     runs-on: windows-latest
@@ -176,36 +176,71 @@ jobs:
           cargo build --release --locked --target x86_64-pc-windows-msvc
           cargo build --release --locked --target x86_64-pc-windows-msvc -p mdm-nmhost
 
-      - name: Package Windows x64 zip
+      - name: Package Windows x64 installer
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $outDir = "mdm-windows-x64"
+          $stagingDir = "mdm-win-staging"
+          $outDir = "mdm-win-installer"
           $targetDir = "target\x86_64-pc-windows-msvc\release"
-          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $stagingDir, $outDir | Out-Null
 
           if (Test-Path "$targetDir\misterdownloadmanager.exe") {
-            Copy-Item "$targetDir\misterdownloadmanager.exe" "$outDir\"
+            $mainExe = "$targetDir\misterdownloadmanager.exe"
           } elseif (Test-Path "$targetDir\mdm.exe") {
-            Copy-Item "$targetDir\mdm.exe" "$outDir\"
+            $mainExe = "$targetDir\mdm.exe"
           } else {
             Write-Error "Main .exe binary not found in $targetDir"
           }
+          Copy-Item $mainExe "$stagingDir\MisterDownloadManager.exe"
 
           if (Test-Path "$targetDir\misterdownloadmanager-nmhost.exe") {
-            Copy-Item "$targetDir\misterdownloadmanager-nmhost.exe" "$outDir\"
+            Copy-Item "$targetDir\misterdownloadmanager-nmhost.exe" "$stagingDir\"
           } elseif (Test-Path "$targetDir\mdm-nmhost.exe") {
-            Copy-Item "$targetDir\mdm-nmhost.exe" "$outDir\"
+            Copy-Item "$targetDir\mdm-nmhost.exe" "$stagingDir\"
           }
 
-          Compress-Archive -Path "$outDir\*" -DestinationPath "misterdownloadmanager-windows-x86_64.zip" -CompressionLevel Optimal -Force
-          Get-Item "misterdownloadmanager-windows-x86_64.zip" | Format-Table Name, Length
+          @'
+          [Setup]
+          AppName=Mister Download Manager
+          AppVersion=0.0.0-${SHORT_SHA}
+          DefaultDirName={autopf}\MisterDownloadManager
+          DefaultGroupName=Mister Download Manager
+          UninstallDisplayIcon={app}\MisterDownloadManager.exe
+          OutputDir=..\mdm-win-installer
+          OutputBaseFilename=MisterDownloadManager-windows-x86_64-setup
+          Compression=lzma2/ultra64
+          SolidCompression=yes
+          ArchitecturesAllowed=x64compatible
+          ArchitecturesInstallIn64BitMode=x64compatible
+          PrivilegesRequired=lowest
+          PrivilegesRequiredOverridesAllowed=dialog
 
-      - name: Upload Windows Package Artifact
+          [Tasks]
+          Name: "desktopicon"; Description: "Create a &desktop icon"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
+
+          [Files]
+          Source: "*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
+
+          [Icons]
+          Name: "{autoprograms}\Mister Download Manager"; Filename: "{app}\MisterDownloadManager.exe"
+          Name: "{autodesktop}\Mister Download Manager"; Filename: "{app}\MisterDownloadManager.exe"; Tasks: desktopicon
+          '@.Replace('${SHORT_SHA}', "${{ needs.check.outputs.short_sha }}") | Set-Content -Path "$stagingDir\installer.iss" -Encoding UTF8
+
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            winget install --id JRSoftware.InnoSetup --accept-source-agreements --accept-package-agreements --silent
+            $env:Path += ";${env:ProgramFiles(x86)}\Inno Setup 6;${env:ProgramFiles}\Inno Setup 7"
+          }
+
+          ISCC.exe "$stagingDir\installer.iss"
+          Get-ChildItem $outDir | Format-Table Name, Length
+
+      - name: Upload Windows Installer Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: misterdownloadmanager-windows-x86_64
-          path: misterdownloadmanager-windows-x86_64.zip
+          name: misterdownloadmanager-windows-x86_64-setup
+          path: mdm-win-installer/MisterDownloadManager-windows-x86_64-setup.exe
           if-no-files-found: error
 
   publish:
@@ -231,10 +266,10 @@ jobs:
 
             - **Flags:** `target-cpu=x86-64-v3`, `opt-level=2`, Fat LTO, `codegen-units=1`, `panic=abort`, stripped
             - **Linux Archive:** `misterdownloadmanager-linux-x86_64-v3.tar.gz` (Clang + LLD, `--icf=safe`)
-            - **Windows Archive:** `misterdownloadmanager-windows-x86_64.zip` (`x86_64-pc-windows-msvc`)
+            - **Windows Installer:** `MisterDownloadManager-windows-x86_64-setup.exe` (`x86_64-pc-windows-msvc`, Inno Setup LZMA2)
           files: |
             release-assets/misterdownloadmanager-linux-x86_64-v3.tar.gz
-            release-assets/misterdownloadmanager-windows-x86_64.zip
+            release-assets/MisterDownloadManager-windows-x86_64-setup.exe
           fail_on_unmatched_files: true
           make_latest: true
           draft: false
