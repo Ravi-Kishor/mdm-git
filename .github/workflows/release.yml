@@ -1,3 +1,286 @@
+name: Generic Linux & Windows Release (Zen 3 / 5600GT)
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "website/**"
+      - "docs/**"
+      - "**/*.md"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if a release for the current upstream commit exists"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 0 * * *" # Daily at midnight UTC (auto-skips if upstream is unchanged)
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+  CARGO_PROFILE_RELEASE_LTO: "fat"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+  CARGO_PROFILE_RELEASE_PANIC: "abort"
+  CARGO_PROFILE_RELEASE_STRIP: "symbols"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "false"
+  CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "false"
+
+jobs:
+  check:
+    name: Check upstream commit and existing release
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.check.outputs.sha }}
+      short_sha: ${{ steps.check.outputs.short_sha }}
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - name: Check upstream commit and existing release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ inputs.force || 'false' }}
+        run: |
+          set -euo pipefail
+          FULL_SHA=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/anefzaoui/misterdownloadmanager/commits/main" \
+            | jq -r '.sha')
+          test -n "$FULL_SHA" && test "$FULL_SHA" != "null"
+
+          SHORT_SHA="${FULL_SHA:0:7}"
+          echo "sha=${FULL_SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+          if [ "$FORCE" != "true" ] && [ "${{ github.event_name }}" = "schedule" ]; then
+            if curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/${{ github.repository }}/releases?per_page=15" \
+              | jq -e --arg sha "$SHORT_SHA" '.[] | select(.tag_name | contains($sha))' >/dev/null; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "Release for upstream commit ${SHORT_SHA} already exists. Skipping build."
+              exit 0
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+  geo:
+    name: Build GeoIP data (Windows)
+    needs: check
+    if: needs.check.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout upstream repository
+        uses: actions/checkout@v4
+        with:
+          repository: anefzaoui/misterdownloadmanager
+          ref: ${{ needs.check.outputs.sha }}
+          persist-credentials: false
+
+      - name: Build IP-to-country table
+        run: python3 tools/geo/build.py --release
+
+      - name: Upload geo-data
+        uses: actions/upload-artifact@v4
+        with:
+          name: geo-data
+          path: crates/geo/data/*
+          retention-days: 1
+
+  build-linux-znver3:
+    name: Build Linux tar.gz (Zen 3 / 5600GT)
+    needs: check
+    if: needs.check.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CC: clang
+      CXX: clang++
+      CFLAGS: "-march=znver3 -mtune=znver3 -O2 -g0 -pipe -fno-plt -ffunction-sections -fdata-sections -fomit-frame-pointer"
+      CXXFLAGS: "-march=znver3 -mtune=znver3 -O2 -g0 -pipe -fno-plt -ffunction-sections -fdata-sections -fomit-frame-pointer"
+      RUSTFLAGS: "-C target-cpu=znver3 -C debuginfo=0 -C strip=symbols -C linker=clang -C link-arg=-fuse-ld=lld -C link-arg=-Wl,-O2,--as-needed,--gc-sections,--icf=safe,-z,pack-relative-relocs"
+
+    steps:
+      - name: Checkout upstream repository
+        uses: actions/checkout@v4
+        with:
+          repository: anefzaoui/misterdownloadmanager
+          ref: ${{ needs.check.outputs.sha }}
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm pigz cmake nasm libclang-dev \
+            libgtk-3-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-znver3-fatlto-o2-lld-nodebug
+
+      - name: Build Optimized Release Binaries
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          cargo build --release --locked -p mdm-nmhost
+
+      - name: Strip, Verify, and Package Linux tar.gz
+        run: |
+          set -euo pipefail
+          mkdir -p mdm-linux-znver3
+
+          if [ -f target/release/misterdownloadmanager ]; then
+            install -m755 target/release/misterdownloadmanager mdm-linux-znver3/
+          elif [ -f target/release/mdm ]; then
+            install -m755 target/release/mdm mdm-linux-znver3/
+          else
+            echo "Main binary not found in target/release" >&2
+            exit 1
+          fi
+
+          if [ -f target/release/misterdownloadmanager-nmhost ]; then
+            install -m755 target/release/misterdownloadmanager-nmhost mdm-linux-znver3/
+          elif [ -f target/release/mdm-nmhost ]; then
+            install -m755 target/release/mdm-nmhost mdm-linux-znver3/
+          fi
+
+          # Strip all remaining symbols, debug info, and compiler comment noise
+          for bin in mdm-linux-znver3/*; do
+            llvm-strip --strip-all --remove-section=.comment --remove-section=.note.gnu.gold-version "$bin" \
+              2>/dev/null || strip --strip-all --remove-section=.comment "$bin"
+
+            if readelf -S "$bin" | grep -q '\.debug_'; then
+              echo "ERROR: Debug sections still present in $bin" >&2
+              exit 1
+            fi
+          done
+
+          # Standard .tar.gz with max multi-threaded compression
+          tar -I "pigz -9" -cf misterdownloadmanager-linux-znver3.tar.gz -C mdm-linux-znver3 .
+          ls -lh mdm-linux-znver3/ misterdownloadmanager-linux-znver3.tar.gz
+
+      - name: Upload Linux Package Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: misterdownloadmanager-linux-znver3
+          path: misterdownloadmanager-linux-znver3.tar.gz
+          if-no-files-found: error
+
+  build-windows-znver3:
+    name: Build Windows Installer (Zen 3 / 5600GT)
+    needs: [check, geo]
+    if: needs.check.outputs.skip != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CFLAGS: "/O2 /arch:AVX2 /Gy /Gw /DNDEBUG"
+      CXXFLAGS: "/O2 /arch:AVX2 /Gy /Gw /DNDEBUG"
+      RUSTFLAGS: "-C target-cpu=znver3 -C debuginfo=0 -C strip=symbols -C link-arg=/OPT:REF -C link-arg=/OPT:ICF -C link-arg=/DEBUG:NONE"
+
+    steps:
+      - name: Checkout upstream repository
+        uses: actions/checkout@v4
+        with:
+          repository: anefzaoui/misterdownloadmanager
+          ref: ${{ needs.check.outputs.sha }}
+          persist-credentials: false
+
+      - name: Download geo-data
+        uses: actions/download-artifact@v4
+        with:
+          name: geo-data
+          path: crates/geo/data
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: win-znver3-fatlto-o2-nodebug
+
+      - name: Install NASM
+        uses: ./.github/actions/nasm
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Build and pack Windows x64 installer
+        shell: pwsh
+        run: |
+          ./tools/installer/build.ps1 -Arch x64
+          Get-ChildItem target/dist | Format-Table Name, Length
+
+      - name: Upload Windows Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: misterdownloadmanager-windows-znver3
+          path: target/dist/MisterDownloadManager-*-setup.exe
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [check, build-linux-znver3, build-windows-znver3]
+    if: needs.check.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: misterdownloadmanager-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: "build-${{ github.run_number }}-${{ needs.check.outputs.short_sha }}"
+          name: "Optimized Zen 3 Build #${{ github.run_number }} (${{ needs.check.outputs.short_sha }})"
+          body: |
+            Automated Linux and Windows `znver3` (Ryzen 5 5600GT / Zen 3) optimized release of MisterDownloadManager built from upstream commit [`${{ needs.check.outputs.short_sha }}`](https://github.com/anefzaoui/misterdownloadmanager/commit/${{ needs.check.outputs.sha }}).
+
+            - **Optimization:** `znver3` (AVX2/FMA/BMI2 + Zen 3 scheduling), `opt-level=2`, Fat LTO, `codegen-units=1`, `panic=abort`, zero debug info
+            - **Linux Archive:** `misterdownloadmanager-linux-znver3.tar.gz` (Clang + LLD, `--gc-sections`, `--icf=safe`, `-z,pack-relative-relocs`, stripped & verified debug-free)
+            - **Windows Installer:** `MisterDownloadManager-*-setup.exe` (`target-cpu=znver3`, `/arch:AVX2`, `/OPT:REF`, `/OPT:ICF`, `/DEBUG:NONE`)
+          files: |
+            release-assets/misterdownloadmanager-linux-znver3.tar.gz
+            release-assets/MisterDownloadManager-*-setup.exe
+            release-assets/SHA256SUMS.txt
+          fail_on_unmatched_files: true
+          make_latest: true
+          draft: false
+          prerelease: false
 name: Generic Linux & Windows Release (x86-64-v3)
 
 on:
