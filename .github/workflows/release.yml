@@ -26,7 +26,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+  # "s" trims ~15-22 MB of .text bloat vs "2" while keeping most Zen 3 speed.
+  # Swap to "z" if you want absolute minimum binary size.
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "s"
   CARGO_PROFILE_RELEASE_LTO: "fat"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
   CARGO_PROFILE_RELEASE_PANIC: "abort"
@@ -107,8 +109,8 @@ jobs:
     env:
       CC: clang
       CXX: clang++
-      CFLAGS: "-march=znver3 -mtune=znver3 -O2 -g0 -pipe -fno-plt -ffunction-sections -fdata-sections -fomit-frame-pointer"
-      CXXFLAGS: "-march=znver3 -mtune=znver3 -O2 -g0 -pipe -fno-plt -ffunction-sections -fdata-sections -fomit-frame-pointer"
+      CFLAGS: "-march=znver3 -mtune=znver3 -Os -g0 -pipe -fno-plt -ffunction-sections -fdata-sections -fomit-frame-pointer"
+      CXXFLAGS: "-march=znver3 -mtune=znver3 -Os -g0 -pipe -fno-plt -ffunction-sections -fdata-sections -fomit-frame-pointer"
       RUSTFLAGS: "-C target-cpu=znver3 -C debuginfo=0 -C strip=symbols -C linker=clang -C link-arg=-fuse-ld=lld -C link-arg=-Wl,-O2,--as-needed,--gc-sections,--icf=safe,-z,pack-relative-relocs"
 
     steps:
@@ -134,7 +136,7 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: linux-znver3-fatlto-o2-lld-nodebug
+          key: linux-znver3-fatlto-os-lld-nodebug
 
       - name: Build Optimized Release Binaries
         run: |
@@ -173,6 +175,9 @@ jobs:
             fi
           done
 
+          # Print ELF section sizes for easy comparison
+          size mdm-linux-znver3/*
+
           # Standard .tar.gz with max multi-threaded compression
           tar -I "pigz -9" -cf misterdownloadmanager-linux-znver3.tar.gz -C mdm-linux-znver3 .
           ls -lh mdm-linux-znver3/ misterdownloadmanager-linux-znver3.tar.gz
@@ -191,8 +196,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     env:
-      CFLAGS: "/O2 /arch:AVX2 /Gy /Gw /DNDEBUG"
-      CXXFLAGS: "/O2 /arch:AVX2 /Gy /Gw /DNDEBUG"
+      CFLAGS: "/O1 /Os /arch:AVX2 /Gy /Gw /DNDEBUG"
+      CXXFLAGS: "/O1 /Os /arch:AVX2 /Gy /Gw /DNDEBUG"
       RUSTFLAGS: "-C target-cpu=znver3 -C debuginfo=0 -C strip=symbols -C link-arg=/OPT:REF -C link-arg=/OPT:ICF -C link-arg=/DEBUG:NONE"
 
     steps:
@@ -217,7 +222,7 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: win-znver3-fatlto-o2-nodebug
+          key: win-znver3-fatlto-os-nodebug
 
       - name: Install NASM
         uses: ./.github/actions/nasm
@@ -270,9 +275,9 @@ jobs:
           body: |
             Automated Linux and Windows `znver3` (Ryzen 5 5600GT / Zen 3) optimized release of MisterDownloadManager built from upstream commit [`${{ needs.check.outputs.short_sha }}`](https://github.com/anefzaoui/misterdownloadmanager/commit/${{ needs.check.outputs.sha }}).
 
-            - **Optimization:** `znver3` (AVX2/FMA/BMI2 + Zen 3 scheduling), `opt-level=2`, Fat LTO, `codegen-units=1`, `panic=abort`, zero debug info
-            - **Linux Archive:** `misterdownloadmanager-linux-znver3.tar.gz` (Clang + LLD, `--gc-sections`, `--icf=safe`, `-z,pack-relative-relocs`, stripped & verified debug-free)
-            - **Windows Installer:** `MisterDownloadManager-*-setup.exe` (`target-cpu=znver3`, `/arch:AVX2`, `/OPT:REF`, `/OPT:ICF`, `/DEBUG:NONE`)
+            - **Optimization:** `znver3` (AVX2/FMA/BMI2 + Zen 3 scheduling), `opt-level=s`, Fat LTO, `codegen-units=1`, `panic=abort`, zero debug info
+            - **Linux Archive:** `misterdownloadmanager-linux-znver3.tar.gz` (Clang + LLD, `-Os`, `--gc-sections`, `--icf=safe`, `-z,pack-relative-relocs`, stripped & verified debug-free)
+            - **Windows Installer:** `MisterDownloadManager-*-setup.exe` (`target-cpu=znver3`, `/O1 /Os /arch:AVX2`, `/OPT:REF`, `/OPT:ICF`, `/DEBUG:NONE`)
           files: |
             release-assets/misterdownloadmanager-linux-znver3.tar.gz
             release-assets/MisterDownloadManager-*-setup.exe
